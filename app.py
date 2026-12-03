@@ -310,6 +310,221 @@ def render_ticker(live_spot, live_margins):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# STRESS TEST AUDIT
+# Independent closed-form recompute + input trace so the ±25% stress boxes can
+# be cross-checked by hand (or in Excel) for any location.
+#
+#   3-2-1 per bbl crude = (2 bbl gas + 1 bbl diesel - 3 bbl crude) / 3
+#                       = 28 x gas$/gal + 14 x diesel$/gal - crude$/bbl
+#   Crude shock  s  ->  delta = -s x crude                (depends ONLY on crude)
+#   Product shock s ->  delta = +s x (28 x gas + 14 x dsl) (depends ONLY on wholesale)
+# So two locations can only differ in stress swing if their crude price or
+# their wholesale gas/diesel differ — the audit shows exactly which.
+# ══════════════════════════════════════════════════════════════════════════════
+STRESS_SHOCK = 0.25
+
+
+def _cf321(crude, gas, dsl):
+    """Independent closed-form 3-2-1 ($/bbl crude). Does not call the engine."""
+    return 28.0 * gas + 14.0 * dsl - crude
+
+
+def _stress_audit(r, shock=STRESS_SHOCK, tol=0.01):
+    """Pure function (no Streamlit). Returns inputs, scenarios, trace, flags."""
+    n     = r.get("display", "")
+    loc   = next((l for l in LOCATIONS if l["display"] == n), {})
+    crude = float(r.get("crude_light") or 0)
+    gas   = float(r.get("wholesale_gas") or 0)
+    dsl   = float(r.get("wholesale_diesel") or 0)
+    basket      = 28.0 * gas + 14.0 * dsl          # product revenue per bbl crude
+    base_head   = r.get("spread_321")              # headline shown on the cards
+    base_stress = _c321(crude, gas, dsl)           # engine fn on the stress inputs
+    base_closed = _cf321(crude, gas, dsl)
+
+    defs = [
+        ("Crude +25%",    crude*(1+shock), gas,            dsl,            -shock*crude),
+        ("Products +25%", crude,           gas*(1+shock),  dsl*(1+shock),   shock*basket),
+        ("Crude −25%",    crude*(1-shock), gas,            dsl,             shock*crude),
+        ("Products −25%", crude,           gas*(1-shock),  dsl*(1-shock),  -shock*basket),
+    ]
+    scenarios = []
+    for lbl, c, g, d, exp_delta in defs:
+        eng    = _c321(c, g, d)
+        closed = _cf321(c, g, d)
+        scenarios.append({
+            "Scenario":            lbl,
+            "Crude $/bbl":         round(c, 2),
+            "Gas $/gal":           round(g, 4),
+            "Diesel $/gal":        round(d, 4),
+            "Engine 3-2-1":        round(eng, 2),
+            "Independent 3-2-1":   round(closed, 2),
+            "Gap (engine-indep)":  round(eng - closed, 2),
+            "Δ shown on card":     round(eng - (base_head or 0), 2),
+            "Δ vs recomputed base":round(eng - base_stress, 2),
+            "Δ expected (algebra)":round(exp_delta, 2),
+        })
+
+    # ── Input trace: retail -> tax -> distribution -> wholesale ───────────────
+    dist = r.get("dist_margin")
+    trace = []
+    for prod, rk, fk, sk, pk, wk in [
+        ("Gasoline", "retail_gas",    "federal_tax_gas",    "state_tax_gas",    "pretax_gas",    "wholesale_gas"),
+        ("Diesel",   "retail_diesel", "federal_tax_diesel", "state_tax_diesel", "pretax_diesel", "wholesale_diesel"),
+    ]:
+        ret, fed, stt = r.get(rk), r.get(fk), r.get(sk)
+        ws = r.get(wk)
+        calc = None
+        if None not in (ret, fed, stt, dist):
+            calc = ret - fed - stt - dist
+        trace.append({
+            "Product":               prod,
+            "Retail $/gal":          ret,
+            "− Federal tax":         fed,
+            "− State tax":           stt,
+            "Pre-tax (engine)":      r.get(pk),
+            "− Distribution":        dist,
+            "Wholesale (recalc)":    None if calc is None else round(calc, 4),
+            "Wholesale (engine)":    ws,
+            "Residual":              None if (calc is None or ws is None) else round(ws - calc, 4),
+        })
+
+    # ── Flags ─────────────────────────────────────────────────────────────────
+    flags = []   # (level, message)  level: error | warn | info
+    if min(crude, gas, dsl) <= 0:
+        flags.append(("error", "A stress input is zero/missing — stress values are not meaningful."))
+    for s in scenarios:
+        if abs(s["Gap (engine-indep)"]) > tol:
+            flags.append(("error",
+                f"Engine 3-2-1 function disagrees with the closed form in '{s['Scenario']}' "
+                f"by ${s['Gap (engine-indep)']:+.2f}. Check engine/crack.py."))
+            break
+    if base_head is None:
+        flags.append(("warn", "Headline 3-2-1 is missing, so card deltas use a $0 base."))
+    elif abs(base_head - base_stress) > tol:
+        flags.append(("error",
+            f"Headline 3-2-1 (${base_head:.2f}) ≠ 3-2-1 recomputed from the stress inputs "
+            f"(${base_stress:.2f}). Gap ${base_head - base_stress:+.2f}. "
+            f"Every card delta is shifted by this gap — the card base and the stress inputs "
+            f"are not the same calculation."))
+    if crude and not (30 <= crude <= 150):
+        flags.append(("warn", f"Crude ${crude:.2f}/bbl is outside the 30–150 sanity range."))
+    for nm, v in (("Wholesale gasoline", gas), ("Wholesale diesel", dsl)):
+        if v and not (1.0 <= v <= 4.5):
+            flags.append(("warn", f"{nm} ${v:.3f}/gal is outside the 1.00–4.50 sanity range."))
+    if gas and dsl and dsl < gas:
+        flags.append(("info", "Wholesale diesel is below wholesale gasoline (unusual)."))
+    for t in trace:
+        if t["Residual"] is not None and abs(t["Residual"]) > 0.02:
+            flags.append(("info",
+                f"{t['Product']}: engine wholesale differs from retail − taxes − distribution "
+                f"by ${t['Residual']:+.3f}/gal (location differential or adjustment in engine)."))
+    if (base_head or 0) < 5:
+        flags.append(("info", f"Base 3-2-1 is thin (${(base_head or 0):.2f}/bbl): ±25% moves are "
+                              f"large relative to the base, so % changes look dramatic."))
+
+    return {
+        "display": n, "state": loc.get("state", ""), "metro": loc.get("aaa_metro", ""),
+        "light_diff": loc.get("light_diff"), "source": r.get("source", ""),
+        "crude": crude, "gas": gas, "dsl": dsl, "basket": basket,
+        "base_head": base_head, "base_stress": base_stress, "base_closed": base_closed,
+        "scenarios": scenarios, "trace": trace, "flags": flags,
+        "max_gap": max(abs(s["Gap (engine-indep)"]) for s in scenarios),
+        "hand_calc": f"28 × {gas:.4f} + 14 × {dsl:.4f} − {crude:.2f} = {base_closed:.2f}",
+    }
+
+
+def _stress_audit_df(live_margins):
+    """One row per location, side by side, so outliers (e.g. Oklahoma) stand out."""
+    audits = [_stress_audit(r) for r in live_margins]
+    if not audits:
+        return pd.DataFrame()
+    import statistics as _stat
+    med_crude  = _stat.median(a["crude"]  for a in audits)
+    med_basket = _stat.median(a["basket"] for a in audits)
+    rows = []
+    for a in audits:
+        sc = {s["Scenario"]: s for s in a["scenarios"]}
+        crude_dev  = (a["crude"]  / med_crude  - 1) * 100 if med_crude  else 0
+        basket_dev = (a["basket"] / med_basket - 1) * 100 if med_basket else 0
+        errs = [m for lvl, m in a["flags"] if lvl == "error"]
+        rows.append({
+            "Location":            a["display"],
+            "State":               a["state"],
+            "AAA Metro":           a["metro"],
+            "Crude $/bbl":         round(a["crude"], 2),
+            "Wholesale Gas $/gal": round(a["gas"], 4),
+            "Wholesale Dsl $/gal": round(a["dsl"], 4),
+            "Product Basket $/bbl (28g+14d)": round(a["basket"], 2),
+            "Headline 3-2-1":      None if a["base_head"] is None else round(a["base_head"], 2),
+            "Recomputed 3-2-1":    round(a["base_stress"], 2),
+            "Base Gap":            None if a["base_head"] is None else round(a["base_head"] - a["base_stress"], 2),
+            "Crude ±25% (algebra)": round(0.25 * a["crude"], 2),
+            "Products ±25% (algebra)": round(0.25 * a["basket"], 2),
+            "Crude +25% Δ (card)":    sc["Crude +25%"]["Δ shown on card"],
+            "Products +25% Δ (card)": sc["Products +25%"]["Δ shown on card"],
+            "Crude −25% Δ (card)":    sc["Crude −25%"]["Δ shown on card"],
+            "Products −25% Δ (card)": sc["Products −25%"]["Δ shown on card"],
+            "Engine vs Indep. max gap": round(a["max_gap"], 2),
+            "Crude vs median %":   round(crude_dev, 1),
+            "Basket vs median %":  round(basket_dev, 1),
+            "Outlier":             "⚠️" if (abs(crude_dev) > 10 or abs(basket_dev) > 10) else "",
+            "Status":              "❌ " + "; ".join(errs)[:80] if errs else "✅ reconciled",
+        })
+    return pd.DataFrame(rows)
+
+
+def _render_stress_audit(r, live_margins):
+    """Expander shown under the stress test in the Today tab."""
+    a = _stress_audit(r)
+    errs = [m for lvl, m in a["flags"] if lvl == "error"]
+    label = "🔎 Stress Test Audit — cross-check these numbers" + ("  ·  ❌ needs attention" if errs else "  ·  ✅ reconciled")
+    with st.expander(label, expanded=bool(errs)):
+        for lvl, msg in a["flags"]:
+            {"error": st.error, "warn": st.warning, "info": st.info}[lvl](msg)
+        if not a["flags"]:
+            st.success("Engine 3-2-1 matches the independent closed form, and the card base "
+                       "equals the 3-2-1 recomputed from the stress inputs.")
+
+        st.markdown("**1 · Hand check (do this in Excel or on paper)**")
+        st.code(
+            "3-2-1 = (2 × Gas × 42 + Diesel × 42 − 3 × Crude) / 3 = 28·Gas + 14·Diesel − Crude\n"
+            f"Base  : {a['hand_calc']}   (engine: {a['base_stress']:.2f}, headline: "
+            f"{'—' if a['base_head'] is None else format(a['base_head'], '.2f')})\n"
+            f"Crude ±25%    → Δ = ∓0.25 × {a['crude']:.2f} = ∓{0.25*a['crude']:.2f}\n"
+            f"Products ±25% → Δ = ±0.25 × (28×{a['gas']:.4f} + 14×{a['dsl']:.4f}) "
+            f"= ±0.25 × {a['basket']:.2f} = ±{0.25*a['basket']:.2f}",
+            language=None)
+
+        st.markdown("**2 · Scenario reconciliation** — Engine vs Independent should match to the cent; "
+                    "'Δ shown on card' should equal 'Δ expected'.")
+        st.dataframe(pd.DataFrame(a["scenarios"]), use_container_width=True, hide_index=True)
+
+        st.markdown("**3 · Where the inputs come from** — "
+                    f"AAA metro **{a['metro'] or '—'}**, state **{a['state'] or '—'}**, "
+                    f"light diff **{a['light_diff']}**, source **{a['source'] or '—'}**")
+        st.dataframe(pd.DataFrame(a["trace"]), use_container_width=True, hide_index=True)
+
+        df = _stress_audit_df(live_margins)
+        if not df.empty:
+            me = df[df["Location"] == a["display"]]
+            if not me.empty:
+                m = me.iloc[0]
+                st.markdown(
+                    f"**4 · Versus the portfolio** — crude is **{m['Crude vs median %']:+.1f}%** and the "
+                    f"product basket is **{m['Basket vs median %']:+.1f}%** vs the portfolio median. "
+                    "Because the swing depends only on those two numbers, a location is a stress outlier "
+                    "only if one of them is.")
+            with st.expander("All locations side by side"):
+                st.dataframe(df, use_container_width=True, hide_index=True)
+
+        st.download_button(
+            "⬇️ Download stress audit (this location)",
+            data=pd.DataFrame(a["scenarios"]).to_csv(index=False),
+            file_name=f"stress_audit_{a['display'].replace(' ', '_').replace(',', '').lower()}.csv",
+            mime="text/csv", key=f"stress_audit_dl_{a['display']}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # COST TRANSPARENCY PANEL
 # ══════════════════════════════════════════════════════════════════════════════
 def _render_cost_transparency(n, grm_bbl, tp, live_mode=True):
@@ -1062,6 +1277,9 @@ def show_detail(live_margins, strip, sheet_prices, live_spot):
                             orientation="h",yanchor="bottom",y=1.05),
                 margin=dict(l=0,r=0,t=36,b=0),height=320)
             st.plotly_chart(fig_bar, use_container_width=True)
+
+        # ── Stress test audit ─────────────────────────────────────────────────
+        _render_stress_audit(r, live_margins)
 
         # ── Cost Transparency Panel ───────────────────────────────────────────
         _render_cost_transparency(n, r.get("spread_full"), tp, live_mode=True)
@@ -1889,6 +2107,26 @@ def show_management_report(live_margins, strip, sheet_prices, live_spot):
     st.dataframe(pd.DataFrame(summary_rows), use_container_width=True,
                  hide_index=True)
 
+    # ── Stress test audit (portfolio) ─────────────────────────────────────────
+    _audit_df = _stress_audit_df(live_margins)
+    _n_bad = int((_audit_df["Status"].str.startswith("❌")).sum()) if not _audit_df.empty else 0
+    with st.expander(
+            "🔎 Stress Test Audit — all locations side by side"
+            + (f"  ·  ❌ {_n_bad} need attention" if _n_bad else "  ·  ✅ all reconciled"),
+            expanded=bool(_n_bad)):
+        st.caption(
+            "3-2-1 = 28·Gas + 14·Diesel − Crude ($/bbl crude). A ±25% crude shock moves it by "
+            "∓0.25×Crude; a ±25% product shock moves it by ±0.25×(28·Gas+14·Diesel). "
+            "So stress swings differ between sites ONLY if crude or wholesale prices differ. "
+            "'Base Gap' ≠ 0 means the card's headline 3-2-1 is not the same calculation as the stress inputs.")
+        if not _audit_df.empty:
+            st.dataframe(_audit_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "⬇️ Download stress audit (all locations)",
+                data=_audit_df.to_csv(index=False),
+                file_name=f"rogue_stress_audit_{datetime.now().strftime('%Y%m%d')}.csv",
+                mime="text/csv", key="stress_audit_portfolio_dl")
+
     st.markdown("---")
 
     # ── One card per location ─────────────────────────────────────────────────
@@ -2074,6 +2312,13 @@ def show_management_report(live_margins, strip, sheet_prices, live_spot):
                        font-family:monospace;color:{clr2}'>${val:.2f}</div>
                   <div style='font-size:11px;color:{clr2}'>{sign} {sign_str(delta)}/bbl</div>
                 </div>""", unsafe_allow_html=True)
+            _aud = _stress_audit(r)
+            _aud_err = [m for lvl, m in _aud["flags"] if lvl == "error"]
+            st.caption(
+                f"{'❌' if _aud_err else '✅'} Audit · crude ${_aud['crude']:.2f} · "
+                f"basket ${_aud['basket']:.2f} (28·{_aud['gas']:.3f}+14·{_aud['dsl']:.3f}) · "
+                f"crude ±25% = ∓${0.25*_aud['crude']:.2f} · products ±25% = ±${0.25*_aud['basket']:.2f}"
+                + (f" · {_aud_err[0]}" if _aud_err else ""))
 
             # ── Forward averages table ────────────────────────────────────────
             st.markdown("<br>", unsafe_allow_html=True)
@@ -2228,7 +2473,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
 # # app.py — Rogue Refinery Economics v6
 # # Today tab: clean 3-panel layout, no clutter
@@ -2702,6 +2946,13 @@ if __name__ == "__main__":
 #             <div class='mc-sub'>before opex · full yield basis</div>
 #         </div>""", unsafe_allow_html=True)
 #         st.markdown("<br>", unsafe_allow_html=True)
+
+#     # Report button
+#     rp1, rp2 = st.columns([3,1])
+#     with rp2:
+#         if st.button("📋 Management Report", use_container_width=True):
+#             st.session_state["view"] = "report"
+#             st.rerun()
 
 #     # Map
 #     st.markdown("<div class='sec-hdr'>Portfolio Map — 3-2-1 Crack Spread</div>",
@@ -3954,6 +4205,439 @@ if __name__ == "__main__":
 # # ══════════════════════════════════════════════════════════════════════════════
 # # MAIN
 # # ══════════════════════════════════════════════════════════════════════════════
+
+
+
+# # ══════════════════════════════════════════════════════════════════════════════
+# # MANAGEMENT REPORT
+# # ══════════════════════════════════════════════════════════════════════════════
+# def _fwd_averages(strip, loc_cfg, n, sheet_prices, live_spot):
+#     """
+#     Compute forward crack averages for a location using session state
+#     basis values if set, otherwise config defaults.
+#     Returns dict with keys: months_3, months_6, months_12, months_24
+#     Each value: {crack_321, crack_full, net_margin, grm_mm}
+#     """
+#     # Pull basis from session state (user may have tuned in dashboard)
+#     # Fall back to config defaults if not set
+#     light_qual    = st.session_state.get(f"fwd_light_qual_{n}",
+#                     loc_cfg.get("light_quality_diff",    loc_cfg.get("light_diff",0)))
+#     light_tariff  = st.session_state.get(f"fwd_light_tariff_{n}",
+#                     loc_cfg.get("light_transport_tariff", 2.50))
+#     heavy_qual    = st.session_state.get(f"fwd_heavy_qual_{n}",
+#                     loc_cfg.get("heavy_quality_diff",    loc_cfg.get("heavy_diff",0)))
+#     heavy_tariff  = st.session_state.get(f"fwd_heavy_tariff_{n}",
+#                     loc_cfg.get("heavy_transport_tariff", 2.50))
+#     light_pct     = st.session_state.get(f"fwd_light_pct_{n}", 80.0)
+#     light_f       = light_pct / 100.0
+#     heavy_f       = 1.0 - light_f
+#     light_total   = light_qual + light_tariff
+#     heavy_total   = heavy_qual + heavy_tariff
+#     blended_diff  = round(light_f * light_total + heavy_f * heavy_total, 4)
+
+#     gas_basis     = st.session_state.get(f"fwd_gas_basis_{n}",  loc_cfg.get("gas_diff",0))
+#     die_basis     = st.session_state.get(f"fwd_die_basis_{n}",  loc_cfg.get("diesel_diff",0))
+
+#     spec          = sheet_prices.get(n, {})
+#     ulsd          = live_spot.get("ulsd_gal",3.5) or 3.5
+#     wti           = live_spot.get("wti_bbl",80)   or 80
+
+#     jet_base      = st.session_state.get(f"fwd_jet_{n}",     spec.get("jet_gal",    ulsd*1.05))
+#     jet_delta     = st.session_state.get(f"fwd_jet_delta_{n}", 0.0)
+#     bnk_base      = st.session_state.get(f"fwd_bunker_{n}",  spec.get("bunker_gal", ulsd*0.70))
+#     bnk_delta     = st.session_state.get(f"fwd_bunker_delta_{n}", 0.0)
+#     asp_base      = st.session_state.get(f"fwd_asphalt_{n}", spec.get("asphalt_gal",ulsd*0.60))
+#     asp_delta     = st.session_state.get(f"fwd_asphalt_delta_{n}", 0.0)
+#     lpg_base      = st.session_state.get(f"fwd_lpg_{n}",     spec.get("lpg_gal",round(wti*0.50/42,3)))
+#     lpg_delta     = st.session_state.get(f"fwd_lpg_delta_{n}", 0.0)
+
+#     eff_jet       = jet_base + jet_delta
+#     eff_bunker    = bnk_base + bnk_delta
+#     eff_asphalt   = asp_base + asp_delta
+#     eff_lpg       = lpg_base + lpg_delta
+
+#     fwd_yields    = {k: round(st.session_state.get(f"fwd_y_{k}_{n}",
+#                     YIELD_DEFAULTS.get(k,0)*100)/100, 6)
+#                     for k in YIELD_DEFAULTS}
+
+#     tp            = int(st.session_state.get(f"fwd_tp_{n}", loc_cfg.get("throughput",30000)))
+
+#     # Opex deductions from session state
+#     total_deductions = sum(
+#         float(st.session_state.get(k, d)) for k,d in [
+#             (f"ct_opex_{n}",           4.00),
+#             (f"ct_prod_transport_{n}",  0.50),
+#             (f"ct_blendstock_{n}",      1.20),
+#             (f"ct_rin_{n}",             0.80),
+#             (f"ct_maintenance_{n}",     0.75),
+#         ]
+#     )
+
+#     loc_fwd = compute_forward_crack(
+#         strip=strip, crude_diff=blended_diff,
+#         gas_diff=gas_basis, diesel_diff=die_basis,
+#         jet_fwd=eff_jet, bunker_fwd=eff_bunker,
+#         asphalt_fwd=eff_asphalt, lpg_fwd=eff_lpg,
+#         yields=fwd_yields)
+
+#     if not loc_fwd:
+#         return None
+
+#     valid = [r for r in loc_fwd if r.get("crack_321") is not None]
+#     if not valid:
+#         return None
+
+#     def _avg(rows, field):
+#         vals = [r.get(field) for r in rows if r.get(field) is not None]
+#         return round(sum(vals)/len(vals), 2) if vals else None
+
+#     def _period(rows):
+#         c321  = _avg(rows, "crack_321")
+#         cfull = _avg(rows, "crack_full")
+#         net   = round(cfull - total_deductions, 2) if cfull else None
+#         grm_mm= round(cfull * tp * 30 / 1e6, 2)  if cfull else None
+#         net_mm= round(net   * tp * 30 / 1e6, 2)  if net   else None
+#         return {"crack_321": c321, "crack_full": cfull,
+#                 "net": net, "grm_mm": grm_mm, "net_mm": net_mm}
+
+#     return {
+#         "3mo":  _period(valid[:3]),
+#         "6mo":  _period(valid[:6]),
+#         "12mo": _period(valid[:12]),
+#         "24mo": _period(valid[:24]),
+#         "monthly": valid,
+#         "deductions": total_deductions,
+#         "tp": tp,
+#     }
+
+
+# def show_management_report(live_margins, strip, sheet_prices, live_spot):
+#     """
+#     Management Report — scrolling one-card-per-location view.
+#     Read-only. Uses live data for Today, session state basis for Forward.
+#     """
+#     # ── Header ────────────────────────────────────────────────────────────────
+#     rpt_top, rpt_back = st.columns([5,1])
+#     with rpt_back:
+#         if st.button("← Dashboard", use_container_width=True):
+#             st.session_state["view"] = "portfolio"
+#             st.rerun()
+#     with rpt_top:
+#         st.markdown(
+#             f"<h3 style='color:#E6EDF3;margin:0'>📋 Management Report</h3>"
+#             f"<p style='color:#8B949E;font-size:11px;margin:2px 0 10px 0'>"
+#             f"All locations · Live market prices · "
+#             f"{datetime.now().strftime('%B %d, %Y %H:%M')} UTC</p>",
+#             unsafe_allow_html=True)
+
+#     # ── Portfolio summary table ───────────────────────────────────────────────
+#     st.markdown("<div class='sec-hdr'>Portfolio Summary</div>",
+#                 unsafe_allow_html=True)
+
+#     summary_rows = []
+#     for r in live_margins:
+#         n   = r["display"]
+#         loc = next((l for l in LOCATIONS if l["display"]==n), {})
+#         tp  = r.get("throughput",30000)
+#         sfull = r.get("spread_full")
+#         deductions = sum(
+#             float(st.session_state.get(k, d)) for k,d in [
+#                 (f"ct_opex_{n}",4.00),(f"ct_prod_transport_{n}",0.50),
+#                 (f"ct_blendstock_{n}",1.20),(f"ct_rin_{n}",0.80),
+#                 (f"ct_maintenance_{n}",0.75),
+#             ])
+#         net = round(sfull - deductions, 2) if sfull else None
+#         grm_mm = fmt_grm(sfull, tp)
+#         net_mm = round(net * tp * 30 / 1e6, 2) if net else None
+
+#         fwd = _fwd_averages(strip, loc, n, sheet_prices, live_spot)
+#         f12 = fwd["12mo"]["crack_full"] if fwd else None
+
+#         summary_rows.append({
+#             "Location":             n.split("—")[-1].split(",")[0].strip(),
+#             "Today GRM ($/bbl)":    f"${sfull:.2f}" if sfull else "—",
+#             "Est. Net ($/bbl)":     f"${net:.2f}"   if net   else "—",
+#             "GRM/mo ($MM)":         f"${grm_mm:.1f}MM" if grm_mm else "—",
+#             "12mo Fwd Full Yield":  f"${f12:.2f}"   if f12   else "—",
+#             "Status":               spread_label(sfull),
+#         })
+
+#     st.dataframe(pd.DataFrame(summary_rows), use_container_width=True,
+#                  hide_index=True)
+
+#     st.markdown("---")
+
+#     # ── One card per location ─────────────────────────────────────────────────
+#     for r in live_margins:
+#         n   = r["display"]
+#         loc = next((l for l in LOCATIONS if l["display"]==n), {})
+#         tp  = r.get("throughput",30000)
+#         spec= r.get("specialty",{})
+
+#         s321  = r.get("spread_321")
+#         sfull = r.get("spread_full")
+#         s211  = r.get("spread_211")
+#         s532  = r.get("spread_532")
+#         cr_   = r.get("crude_light",0) or 0
+#         ws_g  = r.get("wholesale_gas",0) or 0
+#         ws_d  = r.get("wholesale_diesel",0) or 0
+#         jet_p = spec.get("jet_gal",    SPECIALTY_DEFAULTS["jet_gal"])
+#         bnk_p = spec.get("bunker_gal", SPECIALTY_DEFAULTS["bunker_gal"])
+#         asp_p = spec.get("asphalt_gal",SPECIALTY_DEFAULTS["asphalt_gal"])
+#         lpg_p = spec.get("lpg_gal",    SPECIALTY_DEFAULTS.get("lpg_gal",0.95))
+
+#         yields = {k: v for k, v in YIELD_DEFAULTS.items()}
+#         y_g = yields.get("gasoline",0.445);  y_d = yields.get("ulsd",0.290)
+#         y_j = yields.get("jet",0.110);       y_b = yields.get("bunker",0.035)
+#         y_a = yields.get("asphalt",0.025);   y_l = yields.get("lpg_other",0.040)
+#         _sal = y_g+y_d+y_j+y_b+y_a+y_l
+
+#         gc_=round(ws_g*y_g*42,2); dc_=round(ws_d*y_d*42,2)
+#         jc_=round(jet_p*y_j*42,2);bc_=round(bnk_p*y_b*42,2)
+#         ac_=round(asp_p*y_a*42,2);lc_=round(lpg_p*y_l*42,2)
+#         total_rev = gc_+dc_+jc_+bc_+ac_+lc_
+#         grm_full  = round(total_rev - cr_, 2)
+#         pnl_v     = fmt_grm(s321, tp)
+
+#         # Opex deductions
+#         opex_items = [
+#             ("Refinery Opex",        f"ct_opex_{n}",           4.00),
+#             ("Product Transport",    f"ct_prod_transport_{n}",  0.50),
+#             ("Blendstock Costs",     f"ct_blendstock_{n}",      1.20),
+#             ("RIN Obligations",      f"ct_rin_{n}",             0.80),
+#             ("Maintenance & T/A",    f"ct_maintenance_{n}",     0.75),
+#         ]
+#         total_ded = sum(float(st.session_state.get(k,d)) for _,k,d in opex_items)
+#         net_margin= round(grm_full - total_ded, 2) if grm_full else None
+#         net_mm    = round(net_margin * tp * 30 / 1e6, 2) if net_margin else None
+
+#         # Forward averages
+#         fwd = _fwd_averages(strip, loc, n, sheet_prices, live_spot)
+
+#         clr = spread_color(sfull)
+#         short = n.split("—")[-1].split(",")[0].strip()
+
+#         # ── Location header ───────────────────────────────────────────────────
+#         st.markdown(
+#             f"<div style='background:#161B22;border:1px solid {clr};"
+#             f"border-radius:10px;padding:16px 20px;margin-bottom:12px'>"
+#             f"<div style='display:flex;justify-content:space-between;"
+#             f"align-items:center;flex-wrap:wrap;gap:12px'>"
+#             f"<div>"
+#             f"<div style='font-size:11px;color:#8B949E;text-transform:uppercase;"
+#             f"letter-spacing:2px;margin-bottom:4px'>{n}</div>"
+#             f"<div style='font-size:36px;font-weight:700;font-family:monospace;"
+#             f"color:{clr};line-height:1'>{'$'+str(grm_full)+'/bbl' if grm_full else '—'}</div>"
+#             f"<div style='font-size:12px;color:{clr};letter-spacing:1px;margin-top:2px'>"
+#             f"FULL YIELD GRM · {spread_label(grm_full)}</div>"
+#             f"</div>"
+#             f"<div style='display:flex;gap:20px;flex-wrap:wrap'>"
+#             f"<div style='text-align:center'>"
+#             f"<div style='font-size:9px;color:#8B949E;text-transform:uppercase;letter-spacing:1px'>3-2-1 Ref</div>"
+#             f"<div style='font-size:20px;font-weight:700;font-family:monospace;color:{spread_color(s321)}'>"
+#             f"{'$'+str(s321) if s321 else '—'}</div></div>"
+#             f"<div style='text-align:center'>"
+#             f"<div style='font-size:9px;color:#8B949E;text-transform:uppercase;letter-spacing:1px'>Est. Net</div>"
+#             f"<div style='font-size:20px;font-weight:700;font-family:monospace;"
+#             f"color:{spread_color(net_margin)}'>"
+#             f"{'$'+str(net_margin)+'/bbl' if net_margin else '—'}</div></div>"
+#             f"<div style='text-align:center'>"
+#             f"<div style='font-size:9px;color:#8B949E;text-transform:uppercase;letter-spacing:1px'>GRM/mo</div>"
+#             f"<div style='font-size:20px;font-weight:700;font-family:monospace;color:#3FB950'>"
+#             f"{'$'+str(pnl_v)+'MM' if pnl_v else '—'}</div></div>"
+#             f"<div style='text-align:center'>"
+#             f"<div style='font-size:9px;color:#8B949E;text-transform:uppercase;letter-spacing:1px'>Net/mo</div>"
+#             f"<div style='font-size:20px;font-weight:700;font-family:monospace;"
+#             f"color:{spread_color(net_margin)}'>"
+#             f"{'$'+str(net_mm)+'MM' if net_mm else '—'}</div></div>"
+#             f"</div></div></div>",
+#             unsafe_allow_html=True)
+
+#         col_left, col_right = st.columns([1,1], gap="large")
+
+#         with col_left:
+#             # ── Revenue breakdown horizontal bar ──────────────────────────────
+#             st.markdown("<div class='sec-hdr'>Revenue Contribution by Product</div>",
+#                         unsafe_allow_html=True)
+#             PROD_DATA = [
+#                 ("Gasoline", gc_, "#4A90D9"),
+#                 ("Diesel",   dc_, "#E8A020"),
+#                 ("Jet Fuel", jc_, "#5A9E3A"),
+#                 ("Bunker",   bc_, "#8B4FBF"),
+#                 ("Asphalt",  ac_, "#CC7722"),
+#                 ("LPG/Other",lc_, "#3AA6B9"),
+#             ]
+#             bar_html = "<div style='margin-top:4px'>"
+#             for prod, val, clr2 in PROD_DATA:
+#                 pct = round(val/total_rev*100,1) if total_rev else 0
+#                 w   = max(pct, 2)
+#                 bar_html += (
+#                     f"<div style='display:flex;align-items:center;margin-bottom:5px;gap:8px'>"
+#                     f"<div style='width:80px;font-size:10px;color:#8B949E;text-align:right'>{prod}</div>"
+#                     f"<div style='flex:1;background:#21262D;border-radius:3px;height:18px'>"
+#                     f"<div style='width:{w}%;background:{clr2};border-radius:3px;height:18px;"
+#                     f"display:flex;align-items:center;padding-left:6px'>"
+#                     f"<span style='font-size:10px;font-weight:600;color:#E6EDF3'>{pct}%</span>"
+#                     f"</div></div>"
+#                     f"<div style='width:60px;font-size:10px;color:#E6EDF3;font-family:monospace'>"
+#                     f"${val:.1f}</div>"
+#                     f"</div>"
+#                 )
+#             bar_html += "</div>"
+#             st.markdown(bar_html, unsafe_allow_html=True)
+#             st.caption("$/bbl contribution · % of total product revenue")
+
+#             # ── GRM → Net waterfall table ─────────────────────────────────────
+#             st.markdown("<br>", unsafe_allow_html=True)
+#             st.markdown("<div class='sec-hdr'>Gross → Net Margin Waterfall</div>",
+#                         unsafe_allow_html=True)
+#             wf_rows = [("Gross Refining Margin", grm_full, "#E8A020", True)]
+#             running = grm_full or 0
+#             for label, key, default in opex_items:
+#                 val = float(st.session_state.get(key, default))
+#                 running = round(running - val, 2)
+#                 wf_rows.append((f"  − {label}", -val, "#F85149", False))
+#             wf_rows.append(("Est. Net Margin", net_margin, spread_color(net_margin), True))
+
+#             wf_html = "<div style='font-family:monospace;font-size:12px'>"
+#             for label, val, clr2, is_total in wf_rows:
+#                 weight = "700" if is_total else "400"
+#                 border = f"border-top:1px solid #30363D;margin-top:4px;padding-top:4px" if is_total else ""
+#                 wf_html += (
+#                     f"<div style='display:flex;justify-content:space-between;"
+#                     f"padding:3px 0;{border}'>"
+#                     f"<span style='color:#{'E6EDF3' if is_total else '8B949E'};font-weight:{weight}'>"
+#                     f"{label}</span>"
+#                     f"<span style='color:{clr2};font-weight:{weight}'>"
+#                     f"{'$'+str(abs(val))+'  ' if val and val<0 else ('$'+str(val)+'/bbl' if val else '—')}"
+#                     f"</span></div>"
+#                 )
+#             wf_html += "</div>"
+#             st.markdown(wf_html, unsafe_allow_html=True)
+#             st.caption("Est. Net Margin uses benchmark opex · adjust in Cost Transparency panel")
+
+#         with col_right:
+#             # ── Stress test 2×2 ───────────────────────────────────────────────
+#             st.markdown("<div class='sec-hdr'>Stress Test — 3-2-1 Crack Spread</div>",
+#                         unsafe_allow_html=True)
+#             crude_b = r.get("crude_light", cr_)
+#             gas_b   = r.get("wholesale_gas",  ws_g)
+#             die_b   = r.get("wholesale_diesel",ws_d)
+#             base    = s321 or 0
+#             scenarios = [
+#                 ("Crude +25%",    crude_b*1.25, gas_b,      die_b),
+#                 ("Products +25%", crude_b,      gas_b*1.25, die_b*1.25),
+#                 ("Crude −25%",    crude_b*0.75, gas_b,      die_b),
+#                 ("Products −25%", crude_b,      gas_b*0.75, die_b*0.75),
+#             ]
+#             r1c1,r1c2 = st.columns(2)
+#             r2c1,r2c2 = st.columns(2)
+#             for col,(lbl,c,g,d) in zip([r1c1,r1c2,r2c1,r2c2],scenarios):
+#                 val   = round(_c321(c,g,d),2)
+#                 delta = round(val-base,2)
+#                 is_up = delta >= 0
+#                 bg    = "#0D2A1A" if is_up else "#2A0D0D"
+#                 clr2  = "#3FB950" if is_up else "#F85149"
+#                 sign  = "▲" if is_up else "▼"
+#                 col.markdown(f"""
+#                 <div style='background:{bg};border-radius:8px;padding:12px;
+#                      text-align:center;margin-bottom:6px'>
+#                   <div style='font-size:9px;color:{clr2};letter-spacing:1px;
+#                        text-transform:uppercase;font-weight:600'>{lbl}</div>
+#                   <div style='font-size:10px;color:#8B949E;margin:2px 0'>
+#                       Base: ${base:.2f}</div>
+#                   <div style='font-size:22px;font-weight:700;
+#                        font-family:monospace;color:{clr2}'>${val:.2f}</div>
+#                   <div style='font-size:11px;color:{clr2}'>{sign} {sign_str(delta)}/bbl</div>
+#                 </div>""", unsafe_allow_html=True)
+
+#             # ── Forward averages table ────────────────────────────────────────
+#             st.markdown("<br>", unsafe_allow_html=True)
+#             st.markdown("<div class='sec-hdr'>Forward Economics — Period Averages</div>",
+#                         unsafe_allow_html=True)
+#             if fwd:
+#                 periods = [("3 Month",fwd["3mo"]),("6 Month",fwd["6mo"]),
+#                            ("12 Month",fwd["12mo"]),("24 Month",fwd["24mo"])]
+#                 fwd_html = (
+#                     "<table style='width:100%;border-collapse:collapse;"
+#                     "font-size:11px;font-family:monospace'>"
+#                     "<tr>"
+#                     "<th style='color:#8B949E;font-weight:400;text-align:left;"
+#                     "padding:4px 8px 4px 0'>Period</th>"
+#                     "<th style='color:#8B949E;font-weight:400;text-align:right;"
+#                     "padding:4px 4px'>3-2-1</th>"
+#                     "<th style='color:#8B949E;font-weight:400;text-align:right;"
+#                     "padding:4px 4px'>Full Yield</th>"
+#                     "<th style='color:#8B949E;font-weight:400;text-align:right;"
+#                     "padding:4px 4px'>Est. Net</th>"
+#                     "<th style='color:#8B949E;font-weight:400;text-align:right;"
+#                     "padding:4px 0'>GRM/mo</th>"
+#                     "</tr>"
+#                 )
+#                 for period, p in periods:
+#                     c321_v = f"${p['crack_321']:.2f}" if p.get("crack_321") else "—"
+#                     cfull_v= f"${p['crack_full']:.2f}" if p.get("crack_full") else "—"
+#                     net_v  = f"${p['net']:.2f}" if p.get("net") else "—"
+#                     mm_v   = f"${p['grm_mm']:.1f}MM" if p.get("grm_mm") else "—"
+#                     net_clr= spread_color(p.get("net"))
+#                     fwd_html += (
+#                         f"<tr style='border-top:1px solid #21262D'>"
+#                         f"<td style='color:#E6EDF3;padding:5px 8px 5px 0'>{period}</td>"
+#                         f"<td style='color:{spread_color(p.get('crack_321'))};text-align:right;"
+#                         f"padding:5px 4px'>{c321_v}</td>"
+#                         f"<td style='color:{spread_color(p.get('crack_full'))};text-align:right;"
+#                         f"padding:5px 4px'>{cfull_v}</td>"
+#                         f"<td style='color:{net_clr};text-align:right;"
+#                         f"padding:5px 4px'>{net_v}</td>"
+#                         f"<td style='color:#3FB950;text-align:right;"
+#                         f"padding:5px 0'>{mm_v}</td>"
+#                         f"</tr>"
+#                     )
+#                 fwd_html += "</table>"
+#                 st.markdown(fwd_html, unsafe_allow_html=True)
+
+#                 # Sparkline — forward Full Yield GRM trend
+#                 months_all  = [row["month"] for row in fwd["monthly"] if row.get("crack_full")]
+#                 fullvals_all= [row["crack_full"] for row in fwd["monthly"] if row.get("crack_full")]
+#                 if fullvals_all:
+#                     fig_spark = go.Figure()
+#                     fig_spark.add_trace(go.Scatter(
+#                         x=months_all, y=fullvals_all,
+#                         mode="lines",
+#                         line=dict(color=spread_color(fullvals_all[0]), width=2),
+#                         fill="tozeroy",
+#                         fillcolor="rgba(63,185,80,0.08)" if fullvals_all[0]>=25
+#                                   else "rgba(232,160,32,0.08)",
+#                     ))
+#                     fig_spark.add_hline(y=15, line_dash="dot",
+#                         line_color="#484F58", opacity=0.5)
+#                     fig_spark.update_layout(
+#                         paper_bgcolor="#0D1117", plot_bgcolor="#0D1117",
+#                         margin=dict(l=0,r=0,t=4,b=0), height=80,
+#                         showlegend=False,
+#                         xaxis=dict(visible=False),
+#                         yaxis=dict(visible=False))
+#                     st.plotly_chart(fig_spark, use_container_width=True)
+#                 st.caption(
+#                     f"Basis: config defaults"
+#                     f"{' (may reflect dashboard overrides)' if st.session_state.get(f'_fwd_init_{n}') else ''}"
+#                     f" · deductions ${fwd['deductions']:.2f}/bbl")
+#             else:
+#                 st.info("Forward curve not available.")
+
+#         st.markdown("---")
+
+#     # Footer
+#     st.markdown(
+#         f"<div style='color:#484F58;font-size:10px;text-align:center;margin-top:4px'>"
+#         f"Rogue Refinery Economics · Management Report · "
+#         f"{datetime.now().strftime('%Y-%m-%d %H:%M')} UTC · "
+#         f"GRM is gross margin before opex · Net margin uses benchmark estimates"
+#         f"</div>",
+#         unsafe_allow_html=True)
+
+
+
 # def main():
 #     check_password()
 
@@ -3974,6 +4658,9 @@ if __name__ == "__main__":
 #             "ECONOMICS DASHBOARD</span></div>",
 #             unsafe_allow_html=True)
 #         st.markdown("---")
+#         if st.button("📋 Management Report", use_container_width=True):
+#             st.session_state["view"] = "report"
+#             st.rerun()
 #         if st.button("🔄 Refresh All Data", use_container_width=True):
 #             get_cme.clear(); get_spot.clear()
 #             get_lp.clear();  get_spec.clear()
@@ -4003,6 +4690,8 @@ if __name__ == "__main__":
 #     if view == "portfolio":
 #         show_portfolio(live_margins)
 #         show_methodology()
+#     elif view == "report":
+#         show_management_report(live_margins, strip, sheet_prices, live_spot)
 #     else:
 #         show_detail(live_margins, strip, sheet_prices, live_spot)
 
@@ -4015,4 +4704,3 @@ if __name__ == "__main__":
 
 # if __name__ == "__main__":
 #     main()
-
