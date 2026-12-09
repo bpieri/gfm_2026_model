@@ -89,7 +89,7 @@ st.markdown("""
 /* Basis input label */
 .basis-label{font-size:10px;color:#8B949E;margin-bottom:2px}
 .basis-note{font-size:10px;color:#484F58;margin-top:2px}
-#MainMenu{visibility:hidden}footer{visibility:hidden}header{background:transparent!important}[data-testid="stToolbar"]{visibility:hidden}[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"]{visibility:visible!important;display:flex!important}
+#MainMenu{visibility:hidden}footer{visibility:hidden}header{background:transparent!important}[data-testid="stToolbarActions"],[data-testid="stMainMenu"],.stDeployButton,[data-testid="stAppDeployButton"]{display:none!important}[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"]{visibility:visible!important;display:flex!important}
 .block-container{padding-top:0.3rem !important;padding-bottom:0 !important}
 [data-testid="stAppViewContainer"]>[data-testid="stVerticalBlock"]{padding-top:0 !important}
 h2,h3{margin-top:0 !important}
@@ -2726,11 +2726,28 @@ def show_management_report(live_margins, strip, sheet_prices, live_spot):
 
 
 
+def _refresh_all():
+    for _f in _LIVE_FETCHERS:
+        _f.clear()
+    _fail_registry().clear()
+    auth = st.session_state.get("auth")
+    for k in list(st.session_state.keys()):
+        del st.session_state[k]
+    if auth:
+        st.session_state["auth"] = auth
+    st.rerun()
+
+
+_VIEWS = {"report", "calibration", "health", "portfolio"}
+
+
 def main():
     check_password()
-    if st.query_params.get("health") and not st.session_state.get("_health_qp"):
-        st.session_state["_health_qp"] = True
-        st.session_state["view"] = "health"
+    # URL shortcuts:  ?view=calibration   ?view=health   ?view=report   (or ?health=1)
+    _qv = st.query_params.get("view") or ("health" if st.query_params.get("health") else None)
+    if _qv in _VIEWS and st.session_state.get("_qp_applied") != _qv:
+        st.session_state["_qp_applied"] = _qv
+        st.session_state["view"] = _qv
 
     st.markdown(
         "<h2 style='color:#E6EDF3;margin-bottom:2px;margin-top:-8px'>"
@@ -2738,6 +2755,18 @@ def main():
         "<p style='color:#8B949E;margin-bottom:10px;font-size:12px'>"
         "Portfolio intelligence · CME forward curves · Gross Refining Margin</p>",
         unsafe_allow_html=True)
+
+    # Top navigation — works even if the sidebar is hidden/collapsed
+    _nav = st.columns(5)
+    for _col, (_lbl, _view) in zip(_nav[:4], [("🏠 Dashboard", "portfolio"),
+                                               ("📋 Management Report", "report"),
+                                               ("📐 Retail Calibration", "calibration"),
+                                               ("🩺 Data Health", "health")]):
+        if _col.button(_lbl, use_container_width=True, key=f"nav_{_view}"):
+            st.session_state["view"] = _view
+            st.rerun()
+    if _nav[4].button("🔄 Refresh Data", use_container_width=True, key="nav_refresh"):
+        _refresh_all()
 
     with st.sidebar:
         st.markdown(
@@ -2759,14 +2788,7 @@ def main():
             st.session_state["view"] = "health"
             st.rerun()
         if st.button("🔄 Refresh All Data", use_container_width=True):
-            for _f in _LIVE_FETCHERS:
-                _f.clear()
-            _fail_registry().clear()
-            auth = st.session_state.get("auth")
-            for k in list(st.session_state.keys()):
-                del st.session_state[k]
-            if auth: st.session_state["auth"] = auth
-            st.rerun()
+            _refresh_all()
         st.markdown("---")
         _timing = st.empty()
         st.caption(
@@ -2801,12 +2823,13 @@ def main():
     else:
         show_detail(live_margins, strip, sheet_prices, live_spot)
 
-    _timing.caption(f"⏱ feeds {_t1-_t0:.2f}s · margins {_t2-_t1:.2f}s · "
-                    f"page {time.perf_counter()-_t2:.2f}s")
+    _timing_txt = (f"⏱ feeds {_t1-_t0:.2f}s · margins {_t2-_t1:.2f}s · "
+                   f"page {time.perf_counter()-_t2:.2f}s")
+    _timing.caption(_timing_txt)
     st.markdown(
         f"<div style='color:#484F58;font-size:10px;text-align:right;margin-top:8px'>"
         f"AAA Fuel Gauge · EIA API · CME local xlsx · Google Sheet · "
-        f"{datetime.now().strftime('%Y-%m-%d %H:%M')} UTC</div>",
+        f"{datetime.now().strftime('%Y-%m-%d %H:%M')} UTC · {_timing_txt}</div>",
         unsafe_allow_html=True)
 
 
