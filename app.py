@@ -212,12 +212,20 @@ def _save_last_good(name, obj):
         print(f"  last-good save failed ({name}): {e}")
 
 
+SNAPSHOT_DIR = Path("data/snapshots")   # committed to GitHub (e.g. by refresh_aaa.py)
+
+
 def _load_last_good(name):
-    try:
-        d = json.loads((LAST_GOOD_DIR / f"{name}.json").read_text())
-        return d["data"], d["saved_at"]
-    except Exception:
-        return None, None
+    """Newest of: the container's last-good copy and the committed snapshot."""
+    best = (None, None)
+    for d in (LAST_GOOD_DIR, SNAPSHOT_DIR):
+        try:
+            j = json.loads((d / f"{name}.json").read_text())
+            if j.get("data") and (best[1] is None or str(j["saved_at"]) > best[1]):
+                best = (j["data"], str(j["saved_at"]))
+        except Exception:
+            pass
+    return best
 
 
 def _fetch_checked(name, fn, is_good, tries=2):
@@ -2661,10 +2669,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
 
 
 ############# OLD APP
