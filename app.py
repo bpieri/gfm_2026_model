@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import data_health
+import retail_fallback
 
 from config import (
     LOCATIONS, YIELD_DEFAULTS, SPECIALTY_DEFAULTS,
@@ -273,23 +274,31 @@ def _live_cme():   return _fetch_checked("cme",   fetch_cme_forward_curve, _good
 def _live_spot():  return _fetch_checked("spot",  lambda: fetch_spot_prices(EIA_API_KEY), _good_spot)
 @st.cache_data(ttl=3600, show_spinner=False)
 def _live_lp():    return _fetch_checked("aaa",   lambda: fetch_location_prices(LOCATIONS), _good_lp)
+@st.cache_data(ttl=21600, show_spinner=False)
+def _live_eia_retail(): return _fetch_checked("eia_retail",
+                        lambda: retail_fallback.fetch_eia_retail(LOCATIONS, EIA_API_KEY), bool)
 @st.cache_data(ttl=3600, show_spinner=False)
 def _live_sheet(): return _fetch_checked("sheet", _fetch_specialty_sheet, _good_sheet)
 @st.cache_data(ttl=86400, show_spinner=False)
 def _live_spec():  return _fetch_checked("eia_spec",
                         lambda: fetch_specialty_prices(EIA_API_KEY, FRED_API_KEY), _good_spec)
 
-_LIVE_FETCHERS = (_live_cme, _live_spot, _live_lp, _live_sheet, _live_spec)
+_LIVE_FETCHERS = (_live_cme, _live_spot, _live_lp, _live_sheet, _live_spec, _live_eia_retail)
 
 
 def get_cme():             return _feed("cme",   _live_cme,   {"wti": [], "ulsd": [], "rbob": []})
 def get_spot():            return _feed("spot",  _live_spot,  {"wti_bbl": None, "rbob_gal": None, "ulsd_gal": None})
 def get_lp():
+    # 1) AAA live -> committed snapshot / last good   2) EIA weekly regional fill-in   3) manual
     d = _feed("aaa", _live_lp, {})
-    if d:
-        return d
-    # nothing live and nothing saved: manual-price locations still work, others show "No data"
-    return fetch_location_prices([{**l, "aaa_state": None} for l in LOCATIONS])
+    d = dict(d) if d else fetch_location_prices([{**l, "aaa_state": None} for l in LOCATIONS])
+    need = [l["display"] for l in LOCATIONS if not (d.get(l["display"]) or {}).get("regular")]
+    if need:
+        eia = _feed("eia_retail", _live_eia_retail, {})
+        for n in need:
+            if n in eia:
+                d[n] = eia[n]
+    return d
 def get_specialty_sheet(): return _feed("sheet", _live_sheet, {})
 def get_spec():            return _feed("eia_spec", _live_spec,
                                         {"jet_gal": None, "bunker_gal": None, "asphalt_gal": None})
@@ -304,8 +313,19 @@ def render_feed_banner():
             st.session_state["view"] = "health"
             st.rerun()
     names = {"cme": "CME curve & spot prices", "spot": "Spot prices", "aaa": "AAA retail prices",
-             "sheet": "Google Sheet specialty prices", "eia_spec": "EIA specialty prices"}
-    for k, f in st.session_state.get("_feeds", {}).items():
+             "sheet": "Google Sheet specialty prices", "eia_retail": "EIA retail prices", "eia_spec": "EIA specialty prices"}
+    _feeds = st.session_state.get("_feeds", {})
+    for k, f in _feeds.items():
+        if k == "eia_retail":
+            if f["status"] != "failed":
+                st.warning("⚠️ AAA retail prices are unavailable (AAA blocks automated requests). "
+                           "Locations without an AAA price use EIA weekly state/regional averages"
+                           + (f" (saved copy from {f['asof']})" if f["status"] == "last_good" else "")
+                           + " — less site-specific than AAA metros.")
+            continue
+        if k == "aaa" and f["status"] == "failed" and \
+                _feeds.get("eia_retail", {}).get("status") in ("live", "last_good"):
+            continue   # covered by the EIA message above
         if f["status"] == "last_good":
             st.warning(f"⚠️ {names.get(k, k)}: live fetch failed — showing last good data from "
                        f"{f['asof']}. ({f.get('error','')})")
@@ -337,7 +357,8 @@ def show_data_health(live_margins):
         from fetchers.prices import _scrape_state_metros
         with st.spinner("Testing CME, AAA, Google Sheet, EIA…"):
             st.session_state["_health"] = data_health.run_all(
-                LOCATIONS, _scrape_state_metros, GSHEET_URL, EIA_API_KEY)
+                LOCATIONS, _scrape_state_metros, GSHEET_URL, EIA_API_KEY,
+                retail_fallback.fetch_eia_retail)
     results = st.session_state.get("_health")
     if not results:
         st.info("Click **Run all checks now**. It makes live requests, so it takes ~20–40 seconds.")
