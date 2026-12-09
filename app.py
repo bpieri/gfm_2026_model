@@ -38,7 +38,8 @@ def _scroll_top():
 
 
 st.set_page_config(page_title="Rogue Refinery Economics",
-                   page_icon="🏭", layout="wide")
+                   page_icon="🏭", layout="wide",
+                   initial_sidebar_state="expanded")
 
 st.markdown("""
 <style>
@@ -87,7 +88,7 @@ st.markdown("""
 /* Basis input label */
 .basis-label{font-size:10px;color:#8B949E;margin-bottom:2px}
 .basis-note{font-size:10px;color:#484F58;margin-top:2px}
-#MainMenu{visibility:hidden}footer{visibility:hidden}header{visibility:hidden}
+#MainMenu{visibility:hidden}footer{visibility:hidden}header{background:transparent!important}[data-testid="stToolbar"]{visibility:hidden}[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"]{visibility:visible!important;display:flex!important}
 .block-container{padding-top:0.3rem !important;padding-bottom:0 !important}
 [data-testid="stAppViewContainer"]>[data-testid="stVerticalBlock"]{padding-top:0 !important}
 h2,h3{margin-top:0 !important}
@@ -288,6 +289,12 @@ def get_spec():            return _feed("eia_spec", _live_spec,
 
 def render_feed_banner():
     """Red/amber banner at the top of every page when a feed is degraded."""
+    _bad = [f for f in st.session_state.get("_feeds", {}).values()
+            if f["status"] != "live"]
+    if _bad and st.session_state.get("view") != "health":
+        if st.button("🩺 Open Data Health (diagnose failing feeds)", key="banner_health"):
+            st.session_state["view"] = "health"
+            st.rerun()
     names = {"cme": "CME curve & spot prices", "spot": "Spot prices", "aaa": "AAA retail prices",
              "sheet": "Google Sheet specialty prices", "eia_spec": "EIA specialty prices"}
     for k, f in st.session_state.get("_feeds", {}).items():
@@ -2582,6 +2589,9 @@ def show_management_report(live_margins, strip, sheet_prices, live_spot):
 
 def main():
     check_password()
+    if st.query_params.get("health") and not st.session_state.get("_health_qp"):
+        st.session_state["_health_qp"] = True
+        st.session_state["view"] = "health"
 
     st.markdown(
         "<h2 style='color:#E6EDF3;margin-bottom:2px;margin-top:-8px'>"
@@ -2651,8 +2661,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
 
 
 
