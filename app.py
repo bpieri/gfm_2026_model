@@ -244,20 +244,35 @@ def _fetch_checked(name, fn, is_good, tries=2):
     raise RuntimeError(f"{name}: {err}")
 
 
+FAIL_BACKOFF_S = 600   # after a failed live fetch, don't retry that feed for 10 minutes
+
+
+@st.cache_resource
+def _fail_registry():
+    return {}          # name -> (retry_after_epoch, error)   shared by all sessions
+
+
 def _feed(name, live_fn, empty):
-    """live_fn is a cached function that raises on failure (so failures are not cached)."""
+    """live_fn is a cached function that raises on failure (so failures are not cached).
+    A failed feed is not re-attempted for FAIL_BACKOFF_S, so clicking around stays fast."""
     feeds = st.session_state.setdefault("_feeds", {})
-    try:
-        d = live_fn()
-        feeds[name] = {"status": "live", "asof": None}
-        return d
-    except Exception as e:
-        d, ts = _load_last_good(name)
-        if d is not None:
-            feeds[name] = {"status": "last_good", "asof": ts, "error": str(e)[:160]}
+    reg = _fail_registry()
+    retry_after, err = reg.get(name, (0, ""))
+    if time.time() >= retry_after:
+        try:
+            d = live_fn()
+            reg.pop(name, None)
+            feeds[name] = {"status": "live", "asof": None}
             return d
-        feeds[name] = {"status": "failed", "asof": None, "error": str(e)[:160]}
-        return empty
+        except Exception as e:
+            err = str(e)[:160]
+            reg[name] = (time.time() + FAIL_BACKOFF_S, err)
+    d, ts = _load_last_good(name)
+    if d is not None:
+        feeds[name] = {"status": "last_good", "asof": ts, "error": err}
+        return d
+    feeds[name] = {"status": "failed", "asof": None, "error": err}
+    return empty
 
 
 _good_cme   = lambda d: all(d.get(k) for k in ("wti", "ulsd", "rbob"))
@@ -277,13 +292,16 @@ def _live_lp():    return _fetch_checked("aaa",   lambda: fetch_location_prices(
 @st.cache_data(ttl=21600, show_spinner=False)
 def _live_eia_retail(): return _fetch_checked("eia_retail",
                         lambda: retail_fallback.fetch_eia_retail(LOCATIONS, EIA_API_KEY), bool)
+@st.cache_data(ttl=21600, show_spinner=False)
+def _live_eia_history(): return _fetch_checked("eia_history",
+                        lambda: retail_fallback.fetch_eia_history(LOCATIONS, EIA_API_KEY), bool)
 @st.cache_data(ttl=3600, show_spinner=False)
 def _live_sheet(): return _fetch_checked("sheet", _fetch_specialty_sheet, _good_sheet)
 @st.cache_data(ttl=86400, show_spinner=False)
 def _live_spec():  return _fetch_checked("eia_spec",
                         lambda: fetch_specialty_prices(EIA_API_KEY, FRED_API_KEY), _good_spec)
 
-_LIVE_FETCHERS = (_live_cme, _live_spot, _live_lp, _live_sheet, _live_spec, _live_eia_retail)
+_LIVE_FETCHERS = (_live_cme, _live_spot, _live_lp, _live_sheet, _live_spec, _live_eia_retail, _live_eia_history)
 
 
 def get_cme():             return _feed("cme",   _live_cme,   {"wti": [], "ulsd": [], "rbob": []})
@@ -334,6 +352,98 @@ def render_feed_banner():
                 continue   # proxies are used; not worth a banner
             st.error(f"❌ {names.get(k, k)}: no live data and no saved copy. "
                      f"Open 🩺 Data Health in the sidebar. ({f.get('error','')})")
+
+
+def show_calibration():
+    st.markdown("<h3 style='color:#E6EDF3;margin:0'>📐 Retail Calibration</h3>"
+                "<p style='color:#8B949E;font-size:11px'>Measure how each AAA metro sits relative "
+                "to its EIA state/regional reference, so the EIA fallback starts at a realistic "
+                "price.</p>", unsafe_allow_html=True)
+    if st.button("← Dashboard", key="cal_back"):
+        st.session_state["view"] = "portfolio"
+        st.rerun()
+    st.markdown(
+        "**How:** open each state's AAA page in your browser "
+        "(gasprices.aaa.com/?state=XX). For each metro, type **Current Avg** into *AAA now* and "
+        "**Week Ago Avg** into *AAA wk-ago* (regular and diesel). The spread is AAA minus the "
+        "EIA price for the matching week. Do it for a few weeks (best on Mon/Tue, right after "
+        "EIA publishes), keep the downloaded log, and upload past logs below: the **median** "
+        "over several weeks is the spread to pin.")
+    try:
+        hist = pd.DataFrame(_live_eia_history())
+    except Exception as e:
+        st.error(f"EIA history unavailable: {e}")
+        return
+
+    ref = []
+    for disp, g in hist.groupby("display", sort=False):
+        g = g.sort_values("period", ascending=False)
+        cur = g.iloc[0]
+        prv = g.iloc[1] if len(g) > 1 else None
+        ref.append({
+            "Location": disp, "EIA area": cur["area_name"],
+            "Week now": cur["period"], "EIA reg now": cur["regular"], "EIA dsl now": cur["diesel"],
+            "Week prior": prv["period"] if prv is not None else "",
+            "EIA reg prior": prv["regular"] if prv is not None else None,
+            "EIA dsl prior": prv["diesel"] if prv is not None else None,
+            "AAA reg now": None, "AAA dsl now": None,
+            "AAA reg wk-ago": None, "AAA dsl wk-ago": None})
+    ref_df = pd.DataFrame(ref)
+    locked = [c for c in ref_df.columns if not c.startswith("AAA")]
+    nc = {c: st.column_config.NumberColumn(c, format="%.3f")
+          for c in ref_df.columns if c.startswith("AAA")}
+    edited = st.data_editor(ref_df, disabled=locked, hide_index=True,
+                            use_container_width=True, column_config=nc, key="cal_editor")
+
+    obs = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    for _, r in edited.iterrows():
+        for aaa_c, eia_c, wk_c, prod in (
+                ("AAA reg now", "EIA reg now", "Week now", "regular"),
+                ("AAA dsl now", "EIA dsl now", "Week now", "diesel"),
+                ("AAA reg wk-ago", "EIA reg prior", "Week prior", "regular"),
+                ("AAA dsl wk-ago", "EIA dsl prior", "Week prior", "diesel")):
+            a, e = r[aaa_c], r[eia_c]
+            if pd.notna(a) and pd.notna(e) and r[wk_c]:
+                obs.append({"logged": today, "location": r["Location"], "week": r[wk_c],
+                            "product": prod, "aaa": float(a), "eia": float(e),
+                            "spread": round(float(a) - float(e), 3)})
+    log = pd.DataFrame(obs, columns=["logged", "location", "week", "product", "aaa", "eia", "spread"])
+
+    ups = st.file_uploader("Past calibration logs (CSV downloaded from this page)",
+                           type="csv", accept_multiple_files=True)
+    frames = []
+    for f in ups or []:
+        try:
+            frames.append(pd.read_csv(f))
+        except Exception as e:
+            st.warning(f"Could not read {f.name}: {e}")
+    allobs = pd.concat(frames + [log], ignore_index=True) if (frames or len(log)) else log
+    if allobs.empty:
+        st.info("Enter AAA prices above (or upload past logs) to see spreads.")
+        return
+    allobs = allobs.drop_duplicates(["location", "week", "product"], keep="last")
+
+    g = allobs.groupby(["location", "product"])["spread"].agg(["count", "median", "min", "max"]).reset_index()
+    g["range"] = g["max"] - g["min"]
+    g["status"] = g.apply(lambda x: "✅ stable" if x["count"] >= 3 and x["range"] <= 0.10
+                          else ("🟡 need ≥3 weeks" if x["count"] < 3 else "🟠 volatile (range>0.10)"),
+                          axis=1)
+    st.markdown("**Spread vs EIA ($/gal, AAA minus EIA)**")
+    st.dataframe(g.rename(columns={"count": "n", "median": "median spread"}).round(3),
+                 use_container_width=True, hide_index=True)
+
+    lines = []
+    for loc_name, grp in g.groupby("location"):
+        sp = {r["product"]: round(r["median"], 3) for _, r in grp.iterrows()}
+        lines.append(f"# {loc_name}\n\"eia_spread_gas\": {sp.get('regular', 0)}, "
+                     f"\"eia_spread_diesel\": {sp.get('diesel', 0)},")
+    st.markdown("**Paste into each location's entry in config.py** (medians; wait for ✅ stable "
+                "before relying on them):")
+    st.code("\n".join(lines), language="python")
+    st.download_button("⬇️ Download calibration log (keep it, upload it next week)",
+                       data=allobs.to_csv(index=False),
+                       file_name=f"retail_calibration_{today}.csv", mime="text/csv")
 
 
 def show_data_health(live_margins):
@@ -2642,31 +2752,39 @@ def main():
         if st.button("📋 Management Report", use_container_width=True):
             st.session_state["view"] = "report"
             st.rerun()
+        if st.button("📐 Retail Calibration", use_container_width=True):
+            st.session_state["view"] = "calibration"
+            st.rerun()
         if st.button("🩺 Data Health", use_container_width=True):
             st.session_state["view"] = "health"
             st.rerun()
         if st.button("🔄 Refresh All Data", use_container_width=True):
             for _f in _LIVE_FETCHERS:
                 _f.clear()
+            _fail_registry().clear()
             auth = st.session_state.get("auth")
             for k in list(st.session_state.keys()):
                 del st.session_state[k]
             if auth: st.session_state["auth"] = auth
             st.rerun()
         st.markdown("---")
+        _timing = st.empty()
         st.caption(
             "**Today:** live prices — read only.\n\n"
             "**Forward:** CME strip + location basis.\n\n"
             "Specialty prices (jet/bunker/asphalt/LPG) updated "
             "weekly via Google Sheet.")
 
+    _t0 = time.perf_counter()
     with st.spinner("Loading market data..."):
         strip        = get_cme()
         lp           = get_lp()
         sheet_prices = get_specialty_sheet()
         live_spot    = get_spot()
 
+    _t1 = time.perf_counter()
     live_margins, _, _ = build_live_margins(lp, sheet_prices)
+    _t2 = time.perf_counter()
     render_feed_banner()
     render_ticker(live_spot, live_margins)
 
@@ -2678,9 +2796,13 @@ def main():
         show_management_report(live_margins, strip, sheet_prices, live_spot)
     elif view == "health":
         show_data_health(live_margins)
+    elif view == "calibration":
+        show_calibration()
     else:
         show_detail(live_margins, strip, sheet_prices, live_spot)
 
+    _timing.caption(f"⏱ feeds {_t1-_t0:.2f}s · margins {_t2-_t1:.2f}s · "
+                    f"page {time.perf_counter()-_t2:.2f}s")
     st.markdown(
         f"<div style='color:#484F58;font-size:10px;text-align:right;margin-top:8px'>"
         f"AAA Fuel Gauge · EIA API · CME local xlsx · Google Sheet · "
@@ -2690,7 +2812,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
 ############# OLD APP
 
