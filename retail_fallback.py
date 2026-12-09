@@ -73,14 +73,22 @@ def _series(rows):
     return ser
 
 
-def _area_for(loc, ser):
+def _areas_for(loc, ser):
+    """-> (gas_area, diesel_area). Resolved INDEPENDENTLY: EIA publishes state-level
+    gasoline for only a few states and state-level diesel almost nowhere, so e.g. Texas
+    can be STX for gasoline but PADD 3 (R30) for diesel."""
     st_ = (loc.get("aaa_state") or loc.get("state") or "").upper()
     if not st_ or loc.get("manual_gas"):
-        return None                       # non-US / manual locations are left alone
-    for area in (f"S{st_}", STATE_PADD.get(st_)):
-        if area and (area, "gas") in ser and (area, "diesel") in ser:
-            return area
-    return None
+        return None, None                 # non-US / manual locations are left alone
+    found = []
+    for kind in ("gas", "diesel"):
+        found.append(next((a for a in (f"S{st_}", STATE_PADD.get(st_))
+                           if a and (a, kind) in ser), None))
+    return tuple(found)
+
+
+def _name(ser, area, kind):
+    return ser[(area, kind)][max(ser[(area, kind)])][1] or area
 
 
 def fetch_eia_retail(locations, api_key, timeout=25):
@@ -89,19 +97,22 @@ def fetch_eia_retail(locations, api_key, timeout=25):
     ser = _series(_get_rows(api_key, timeout))
     out = {}
     for loc in locations:
-        area = _area_for(loc, ser)
-        if not area:
+        ga, da = _areas_for(loc, ser)
+        if not (ga and da):
             continue
-        pg = max(ser[(area, "gas")]); pd_ = max(ser[(area, "diesel")])
-        g, aname = ser[(area, "gas")][pg]
-        d = ser[(area, "diesel")][pd_][0]
+        pg, pd_ = max(ser[(ga, "gas")]), max(ser[(da, "diesel")])
+        g, d = ser[(ga, "gas")][pg][0], ser[(da, "diesel")][pd_][0]
+        gname, dname = _name(ser, ga, "gas"), _name(ser, da, "diesel")
         sg = float(loc.get("eia_spread_gas") or 0)
         sd = float(loc.get("eia_spread_diesel") or 0)
+        label = (f"{gname} avg ({pg})" if (ga, pg) == (da, pd_)
+                 else f"{gname} gas ({pg}) / {dname} diesel ({pd_})")
         out[loc["display"]] = {
             "regular": round(g + sg, 3), "diesel": round(d + sd, 3),
             "midgrade": None, "premium": None,
-            "eia_regular": g, "eia_diesel": d, "eia_period": pg, "eia_area": aname or area,
-            "source": f"EIA weekly — {aname or area} avg ({pg})"
+            "eia_regular": g, "eia_diesel": d, "eia_period": pg,
+            "eia_area": gname if gname == dname else f"{gname} / {dname}",
+            "source": f"EIA weekly — {label}"
                       + (f" {sg:+.2f}/{sd:+.2f} site spread" if (sg or sd) else "")}
     if not out:
         areas = sorted({a for a, _ in ser})
@@ -114,17 +125,21 @@ def fetch_eia_history(locations, api_key, weeks=8, timeout=25):
     ser = _series(_get_rows(api_key, timeout))
     out = []
     for loc in locations:
-        area = _area_for(loc, ser)
-        if not area:
+        ga, da = _areas_for(loc, ser)
+        if not (ga and da):
             continue
-        common = sorted(set(ser[(area, "gas")]) & set(ser[(area, "diesel")]), reverse=True)[:weeks]
+        common = sorted(set(ser[(ga, "gas")]) & set(ser[(da, "diesel")]), reverse=True)[:weeks]
+        gname, dname = _name(ser, ga, "gas"), _name(ser, da, "diesel")
         for p in common:
-            out.append({"display": loc["display"], "area": area,
-                        "area_name": ser[(area, "gas")][p][1] or area, "period": p,
-                        "regular": ser[(area, "gas")][p][0], "diesel": ser[(area, "diesel")][p][0]})
+            out.append({"display": loc["display"], "area": ga if ga == da else f"{ga}/{da}",
+                        "area_name": gname if gname == dname else f"{gname} gas / {dname} diesel",
+                        "period": p, "regular": ser[(ga, "gas")][p][0],
+                        "diesel": ser[(da, "diesel")][p][0]})
     if not out:
         raise RuntimeError("no EIA history for any location")
     return out
+
+
 
 # # retail_fallback.py — EIA weekly retail gasoline / diesel (official, API-key based).
 # # Used when AAA is blocked. Coarser than AAA: EIA publishes a STATE average where it has
